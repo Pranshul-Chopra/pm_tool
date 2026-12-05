@@ -83,6 +83,9 @@ export interface Task {
   external_type?: string | null;
   external_labels?: string[] | string;
   sync_status?: string;
+  version?: number;
+  last_sync_error?: string;
+  conflict_remote_json?: string;
   last_synced_at?: string | null;
   created_at?: string;
   updated_at?: string;

@@ -3,7 +3,7 @@
 <div align="center">
   <img src="static/icon.png" width="96" height="96" alt="PM Tool Logo" />
   <h3>Enterprise Product Management Copilot &amp; Sprint Execution Workstation</h3>
-  <p><b>Version 2.2.5 ("Outpost & Nexus")</b> — Local-First, Privacy-Preserving Desktop Application for Windows</p>
+  <p><b>Version 2.2.6 ("Agent Sync & Concurrency")</b> — Local-First, Privacy-Preserving Desktop Application for Windows</p>
 </div>
 
 ---
@@ -15,6 +15,15 @@
 ---
 
 ## 🌟 Key Features
+
+### 🤖 Antigravity MCP Hub, Concurrency Locks & Jira Conflict Engine (`v2.2.6`)
+- **Native Model Context Protocol Server (`mcp_server.py` & `POST /mcp`)**:
+  - Exposes `22` PM Tool operations (projects, sprint stories, batch commits, artifacts, JSON datasets, SQL analytics, sync events, and Jira conflict resolution) over Stdio MCP and HTTP JSON-RPC.
+  - Uses PID-validated live server forwarding (`runtime_port.json`) so external AI agents coordinate seamlessly with the active Electron/Flask desktop instance.
+- **WAL Hardening, Cross-Process Locks & Optimistic Concurrency (`sync_hub.py`)**:
+  - Enforces SQLite WAL/`busy_timeout`, OS `CrossProcessLock` file locks, atomic file swaps (`temp` -> `fsync` -> `os.replace`), and HTTP `409 Conflict` version checks (`expected_version`, `expected_updated_at`) across stories, artifacts, and datasets.
+- **Non-Destructive Two-Way Jira Reconciliation (`adapters/jira_ticket_adapter.py`, `BoardView.tsx`)**:
+  - Pushes pending local/agent changes first, preserves divergent local edits under explicit `sync_status='conflict'` with remote snapshots instead of overwriting, surfaces real `sync_error` states, and provides inline `Keep Local` / `Use Jira` controls plus 4-second live `sync_events` board refresh.
 
 ### 🔌 Connection Outposts & Hexagonal Architecture Nexus (`v2.2.5`)
 - **Hexagonal Architecture & 100% Local Parity (`ports/` & `adapters/`)**:
@@ -160,14 +169,16 @@ pm_tool/
 │       └── release.yml          # Automated GitHub Actions CI/CD pipeline
 ├── README.md                    # Project overview & documentation landing page
 ├── RELEASE_WORKFLOW.md          # Packaging, publishing, and auto-update guide
-├── CHANGELOG.md                 # Semantic versioning history (v2.2.5 current)
+├── CHANGELOG.md                 # Semantic versioning history (v2.2.6 current)
 ├── DEV_HANDBOOK.md              # Technical engineering handbook & architecture spec
 ├── IMPLEMENTATION_PLAN_v225_OUTPOSTS.md # Hexagonal Outposts specification
 ├── requirements.txt             # Python dependencies
-├── version.json                 # Single source of truth for version (2.2.5)
+├── version.json                 # Single source of truth for version (2.2.6)
 ├── main.py                      # Flask factory, server lifecycle, port discovery
-├── routes.py                    # REST API controllers (Projects, Tasks, Outposts, AI)
-├── db.py                        # SQLite schema migrations v8 & connection pool (pmtool.db)
+├── routes.py                    # REST API controllers (Projects, Tasks, Outposts, MCP, AI)
+├── sync_hub.py                  # CrossProcessLock, atomic writes, 409 Conflict & two-way sync
+├── mcp_server.py                # 22-tool Stdio & HTTP MCP bridge with live discovery
+├── db.py                        # SQLite schema migrations v9 & connection pool (pmtool.db)
 ├── artifacts_db.py              # Dedicated SQLite living docs engine (artifacts.db)
 ├── ai_db.py                     # SQLite context store, conversation history (ai_context.db)
 ├── data_engine.py               # Analytical ingestion, guarded SQL engine, KPI widgets
@@ -212,7 +223,7 @@ pm_tool/
 │   └── engine.py                # Directory scanner and BM25 retrieval
 │
 ├── electron/                    # Desktop shell & React 19 SPA client
-│   ├── package.json             # Electron configuration & auto-updater targets (v2.2.5)
+│   ├── package.json             # Electron configuration & auto-updater targets (v2.2.6)
 │   ├── main.js                  # Cascading port discovery, process supervisor, auto-updater
 │   ├── preload.js               # Isolated IPC bridge (electronUpdater, electronNotifier)
 │   ├── src/                     # React 19 + TypeScript + Tailwind single-DOM client
@@ -249,7 +260,8 @@ pm_tool/
 | **v1.2.0** | **In-App Auto-Updater & Assets**<br>• Differential delta background auto-updater<br>• Dynamic cascading port fallback (`5050`–`5065`) | ✅ **Shipped** |
 | **v2.1.0** | **Advanced Analytics, Story Decomposer & What's New**<br>• Calibrated INVEST User Story Decomposer with pre-commit modal & calibrated story points<br>• Advanced Analytics Engine (cohort retention, conversion funnels, correlation matrix, statistical outliers, forecasting)<br>• Data Studio Analytics Workbench integration<br>• Post-update "What's New" release notes modal with restart gating | ✅ **Shipped** |
 | **v2.2.0** | **Onboarding Wizard & Contextual Artifacts Studio**<br>• 🚀 **User Onboarding Flow for First-Time App Launches** (clean-launch detection, initial workspace setup, local Ollama vs cloud AI gateway config, workstation feature tour)<br>• 📝 **Contextual Artifacts Management (Docs - PranshulOS Style)** (in-built rich living document editor, chat-to-document promotion, 1-click export to Markdown, Word `.docx`, & HTML)<br>• 🗄️ **Segregated Database Architecture (`artifacts.db`)** (dedicated 3rd database for document bodies and markdown ASTs to prevent bloat in `pmtool.db` and `ai_context.db`) | ✅ **Shipped** |
-| **v2.2.5 (Latest)** | **Connection Outposts & Hexagonal Architecture Nexus (Jira, Notion, Google Docs)**<br>• 🌐 **Hexagonal Architecture & 100% Local Parity** (`ports/` contracts and `adapters/` for Jira, Notion, GDocs, and local SQLite)<br>• 🔗 **Jira Outpost & Backlog Sync** (two-way ticket synchronization, Jira REST API v3 adapter, dynamic workflow column scaffolding, 1-click "Push to Jira", 1:1 label synchronization)<br>• 📄 **Notion & Google Docs Outpost** (cloud publishing of living PRDs/RFCs from Artifacts Studio to Notion Databases/Pages & Google Docs; RAG knowledge base ingestion)<br>• 🛡️ **Pre-Sync Safety Snapshot & Outpost-as-Dictator Model** (automatic JSON backup snapshots before sync, atomic restore, zero data loss)<br>• 🔒 **SSRF Defensive Perimeter & Machine-Bound Credential Vault** (hardware-salted PBKDF2 encryption, loopback/private IP blocking, token masking)<br>• 🎛️ **Configurable Token Headroom** (React Settings sliders and presets for Chat, Docs, Plans, Tools with native Gemini safety clamping) | ✅ **Shipped** |
+| **v2.2.6 (Latest)** | **Antigravity MCP Hub, Optimistic Concurrency & Jira Conflict Resolution**<br>• 🤖 **MCP Server & Direct Agent Endpoints** (`22` MCP tools over Stdio & `/mcp`, batch commits, JSON dataset APIs)<br>• 🔐 **WAL, CrossProcessLock & 409 Conflict Control** (`sync_hub.py`, `schema_version = 9`, `expected_version`/`expected_updated_at` checks, atomic writes)<br>• 🔄 **Non-Destructive Jira Sync & Conflict UI** (`Keep Local` / `Use Jira` reconciliation, `sync_events` feed, `4s` live board polling) | ✅ **Shipped** |
+| **v2.2.5** | **Connection Outposts & Hexagonal Architecture Nexus (Jira, Notion, Google Docs)**<br>• 🌐 **Hexagonal Architecture & 100% Local Parity** (`ports/` contracts and `adapters/` for Jira, Notion, GDocs, and local SQLite)<br>• 🔗 **Jira Outpost & Backlog Sync** (two-way ticket synchronization, Jira REST API v3 adapter, dynamic workflow column scaffolding, 1-click "Push to Jira", 1:1 label synchronization)<br>• 📄 **Notion & Google Docs Outpost** (cloud publishing of living PRDs/RFCs from Artifacts Studio to Notion Databases/Pages & Google Docs; RAG knowledge base ingestion)<br>• 🛡️ **Pre-Sync Safety Snapshot & Outpost-as-Dictator Model** (automatic JSON backup snapshots before sync, atomic restore, zero data loss)<br>• 🔒 **SSRF Defensive Perimeter & Machine-Bound Credential Vault** (hardware-salted PBKDF2 encryption, loopback/private IP blocking, token masking)<br>• 🎛️ **Configurable Token Headroom** (React Settings sliders and presets for Chat, Docs, Plans, Tools with native Gemini safety clamping) | ✅ **Shipped** |
 | **v2.3.0** | **Team Workspaces & Multi-Vault Architecture**<br>• Isolated project vaults with segregated SQLite databases & collections<br>• Encrypted workspace export, portability & cross-machine synchronization | 🔥 **Next Up (Upcoming Milestone)** |
 
 ---
@@ -299,9 +311,9 @@ $env:CSC_IDENTITY_AUTO_DISCOVERY="false"
 ```
 
 Output assets will be generated in `release/`:
-- `release/PM-Tool-Setup-2.2.5.exe` (1-Click NSIS Installer)
-- `release/PM-Tool-2.2.5.exe` (Portable Executable)
-- `release/PM-Tool-Setup-2.2.5.exe.blockmap` (Differential update map)
+- `release/PM-Tool-Setup-2.2.6.exe` (1-Click NSIS Installer)
+- `release/PM-Tool-2.2.6.exe` (Portable Executable)
+- `release/PM-Tool-Setup-2.2.6.exe.blockmap` (Differential update map)
 - `release/latest.yml` (Auto-update manifest)
 
 ---

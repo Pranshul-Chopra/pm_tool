@@ -1,7 +1,7 @@
 # PM Tool — Developer Handbook
 
 **Document Status:** Current Architecture, Standards, and Engineering Guide  
-**Current Version:** 2.2.5  
+**Current Version:** 2.2.6  
 **Target Platform:** Windows 10/11 Desktop (Local-First, Privacy-Preserving)
 
 ---
@@ -696,6 +696,11 @@ Queries submitted through the UI Sandbox or AI data inspection route to `execute
 │              │ • Jira Sprint Backlog Sync    │ (Shipped)               │
 │              │ • Notion & Google Docs Bridge │                         │
 │              │ • Outpost Credential Vault    │                         │
+├──────────────┼───────────────────────────────┼─────────────────────────┤
+│ v2.2.6       │ Antigravity MCP & Sync Hub    │ ✅ COMPLETED            │
+│              │ • 22-Tool Stdio & /mcp Server │ (Shipped)               │
+│              │ • WAL + CrossProcessLock + 409│                         │
+│              │ • Jira Conflict Resolution UI │                         │
 ├──────────────┼───────────────────────────────┼─────────────────────────┤
 │ v2.3.0       │ Team Workspaces & Vaults      │ 🔥 NEXT UP              │
 │              │ • Isolated Project Vaults     │ (ACTIVE SPRINT)         │

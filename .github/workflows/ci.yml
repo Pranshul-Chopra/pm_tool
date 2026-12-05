@@ -48,4 +48,4 @@ jobs:
 
       - name: Verify Backend Modules Import Cleanly
         run: |
-          python -c "import main, routes, db, ai_db, data_engine, notifier; from tools.document_generator import generate_docx_from_markdown; print('Backend modules verified successfully!')"
+          python -c "import main, routes, db, ai_db, artifacts_db, data_engine, notifier, sync_hub, mcp_server; from tools.document_generator import generate_docx_from_markdown; print('Backend modules verified successfully!')"

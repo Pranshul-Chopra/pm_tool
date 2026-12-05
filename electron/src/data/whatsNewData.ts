@@ -25,10 +25,72 @@ export interface WhatsNewRelease {
 
 export const WHATS_NEW_RELEASES: WhatsNewRelease[] = [
   {
+    version: '2.2.6',
+    codename: 'Agent Sync & Concurrency',
+    date: 'December 2026',
+    isLatest: true,
+    title: 'Antigravity MCP Hub, Optimistic Concurrency & Jira Conflict Resolution',
+    summary:
+      'PM Tool v2.2.6 turns the desktop hub into an external agent-ready platform via native Stdio and HTTP MCP interfaces, cross-process file locking, SQLite WAL hardening, 409 Conflict detection, and non-destructive two-way Jira reconciliation.',
+    highlights: [
+      {
+        id: 'mcp-agent-hub',
+        icon: 'bot',
+        title: 'Antigravity MCP Server & Direct Agent Endpoints',
+        tag: 'Agent Hub',
+        description:
+          '22 Model Context Protocol tools via stdio forwarding or HTTP JSON-RPC (/mcp), plus batch story commits, JSON dataset creation/queries, and living artifact writes.',
+      },
+      {
+        id: 'concurrency-locks',
+        icon: 'database',
+        title: 'WAL Hardening, Cross-Process Locks & 409 Optimistic Checks',
+        tag: 'Concurrency',
+        description:
+          'Shared CrossProcessLock, SQLite WAL + busy_timeout across all databases, atomic file swaps, and expected_version / expected_updated_at conflict detection.',
+      },
+      {
+        id: 'jira-conflict-engine',
+        icon: 'shield',
+        title: 'Non-Destructive Two-Way Jira Sync & Conflict UI',
+        tag: 'Data Integrity',
+        description:
+          'Preserves local and agent edits during Jira pulls by flagging remote divergence as conflicts with inline Keep Local or Use Jira resolution on the board.',
+      },
+      {
+        id: 'live-sync-feed',
+        icon: 'zap',
+        title: 'Incremental Sync Events & Live Board Refresh',
+        tag: 'Real-Time UI',
+        description:
+          'Schema v9 sync_events stream with 4-second board refresh polling and automatic outbound push from Kanban drag-and-drop and MCP edits.',
+      },
+    ],
+    sections: [
+      {
+        title: 'New Features',
+        type: 'feature',
+        items: [
+          'Added mcp_server.py (Stdio MCP with PID-validated live Flask discovery) and POST /mcp HTTP JSON-RPC endpoint exposing 22 PM Tool operations.',
+          'Added REST endpoints for bulk story commits (/api/tasks/batch-commit), JSON datasets (/api/data/sources/json, rows, query), and outpost sync (/api/projects/<id>/sync-outpost, /api/tasks/<id>/resolve-conflict, /api/sync/events).',
+          'Added inline conflict and sync-error resolution banners in BoardView with 4-second incremental event refresh.',
+        ],
+      },
+      {
+        title: 'Concurrency & Sync Hardening',
+        type: 'improvement',
+        items: [
+          'Enabled WAL mode + 10s busy_timeout on analytics_store.db and 10s busy_timeout on pmtool.db and artifacts.db.',
+          'Implemented OS-level CrossProcessLock and atomic temp->fsync->replace writes for dataset JSON files and runtime_port.json.',
+          'Schema v9 adds tasks.version, last_sync_error, conflict_remote_json, and sync_events audit tracking.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2.2.5',
     codename: 'Outpost & Nexus',
     date: 'October 2026',
-    isLatest: true,
     title: 'Connection Outposts & Hexagonal Architecture Nexus',
     summary:
       'PM Tool v2.2.5 introduces secure Connection Outposts for Atlassian Jira Cloud, Notion, and Google Docs, backed by clean Hexagonal Architecture ports, safety-snapshot state synchronization, and an SSRF-hardened credential vault.',

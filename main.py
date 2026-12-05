@@ -44,7 +44,8 @@ def write_runtime_handshake(port: int, host: str = "127.0.0.1"):
         "timestamp": time.time(),
     }
     try:
-        get_runtime_port_file().write_text(json.dumps(info, indent=2), encoding="utf-8")
+        from sync_hub import atomic_write_text
+        atomic_write_text(get_runtime_port_file(), json.dumps(info, indent=2))
     except Exception:
         pass
     # Print clear handshake signal to stdout for Electron child_process listener

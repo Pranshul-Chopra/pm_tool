@@ -38,6 +38,7 @@ class _Pool:
         con = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=10.0)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=10000")
         con.execute("PRAGMA foreign_keys=ON")
         return con
 
@@ -321,6 +322,30 @@ def init_db():
                     except sqlite3.OperationalError:
                         pass
                 con.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (8)")
+
+            if current_ver < 9:
+                for col_def in (
+                    "version INTEGER NOT NULL DEFAULT 1",
+                    "last_sync_error TEXT DEFAULT ''",
+                    "conflict_remote_json TEXT DEFAULT ''",
+                ):
+                    try:
+                        con.execute(f"ALTER TABLE tasks ADD COLUMN {col_def}")
+                    except sqlite3.OperationalError:
+                        pass
+                con.executescript("""
+                    CREATE TABLE IF NOT EXISTS sync_events (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT NOT NULL DEFAULT 'api',
+                        entity_type TEXT NOT NULL,
+                        entity_id TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        project_id INTEGER DEFAULT NULL,
+                        details TEXT DEFAULT '',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    );
+                    INSERT OR IGNORE INTO schema_version (version) VALUES (9);
+                """)
 
 
 # ── AI Config & Policy CRUD ────────────────────────────────────────────────────
@@ -671,7 +696,9 @@ def create_task(
     ticket_type: str = "task",
     **kwargs,
 ) -> dict:
-    """Create a task."""
+    """Create a task with honest outpost sync status tracking and locking."""
+    from sync_hub import CrossProcessLock, record_hub_event, utc_sql_timestamp
+
     t_type = str(ticket_type or "task").strip()
     ext_prov = kwargs.get("external_provider")
     ext_id = kwargs.get("external_id")
@@ -681,80 +708,185 @@ def create_task(
     if isinstance(ext_labels, list):
         import json
         ext_labels = json.dumps(ext_labels)
-    sync_stat = kwargs.get("sync_status", "synced")
+    sync_source = str(kwargs.get("sync_source") or ("jira" if ext_prov == "jira" else "api"))
 
-    with get_db() as con:
-        with con:
-            cur = con.execute(
-                """INSERT INTO tasks (
-                       project_id, title, description, status, priority, due_date,
-                       story_points, acceptance_criteria, assignee, ticket_type,
-                       external_provider, external_id, external_url, external_type,
-                       external_labels, sync_status
-                   )
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   RETURNING *""",
-                (
-                    project_id,
-                    title.strip(),
-                    description.strip(),
-                    status.strip(),
-                    priority.strip(),
-                    due_date.strip(),
-                    int(story_points or 0),
-                    acceptance_criteria.strip(),
-                    assignee.strip(),
-                    t_type,
-                    ext_prov,
-                    ext_id,
-                    ext_url,
-                    ext_type,
-                    ext_labels,
-                    sync_stat,
-                ),
-            )
-            # Touch project updated_at
-            if project_id:
-                con.execute("UPDATE projects SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (project_id,))
-            return dict(cur.fetchone())
+    explicit_sync = kwargs.get("sync_status")
+    with CrossProcessLock("pmtool_db"):
+        with get_db() as con:
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                if explicit_sync is not None:
+                    sync_stat = str(explicit_sync)
+                elif ext_id or ext_prov:
+                    sync_stat = "synced"
+                elif project_id:
+                    prow = con.execute(
+                        "SELECT is_outpost_dictated FROM projects WHERE id = ?",
+                        (project_id,),
+                    ).fetchone()
+                    sync_stat = "pending_push" if (prow and prow["is_outpost_dictated"] == 1) else "local"
+                else:
+                    sync_stat = "local"
+
+                last_sync_err = str(kwargs.get("last_sync_error") or "")
+                now_ts = utc_sql_timestamp()
+                last_synced_at = now_ts if sync_stat == "synced" and kwargs.get("last_synced_at") else kwargs.get("last_synced_at")
+
+                cur = con.execute(
+                    """INSERT INTO tasks (
+                           project_id, title, description, status, priority, due_date,
+                           story_points, acceptance_criteria, assignee, ticket_type,
+                           external_provider, external_id, external_url, external_type,
+                           external_labels, sync_status, last_synced_at, last_sync_error,
+                           version, created_at, updated_at
+                       )
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                       RETURNING *""",
+                    (
+                        project_id,
+                        title.strip(),
+                        description.strip(),
+                        status.strip(),
+                        priority.strip(),
+                        due_date.strip(),
+                        int(story_points or 0),
+                        acceptance_criteria.strip(),
+                        assignee.strip(),
+                        t_type,
+                        ext_prov,
+                        ext_id,
+                        ext_url,
+                        ext_type,
+                        ext_labels,
+                        sync_stat,
+                        last_synced_at,
+                        last_sync_err,
+                        now_ts,
+                        now_ts,
+                    ),
+                )
+                created_row = dict(cur.fetchone())
+                if project_id:
+                    con.execute("UPDATE projects SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (project_id,))
+                record_hub_event(
+                    source=sync_source,
+                    entity_type="task",
+                    entity_id=created_row["id"],
+                    action="created",
+                    project_id=project_id,
+                    details={"title": created_row["title"], "sync_status": sync_stat},
+                    conn=con,
+                )
+                return created_row
 
 
 def update_task(task_id: int, **fields) -> dict | None:
-    """Update task fields (e.g. status, priority, title, description, due_date, story_points, acceptance_criteria, assignee, ticket_type)."""
+    """Update task fields atomically with optional optimistic version/timestamp checks."""
+    from sync_hub import ConflictError, CrossProcessLock, record_hub_event, utc_sql_timestamp
+
+    normalized = dict(fields)
+    expected_version = normalized.pop("expected_version", None)
+    expected_updated_at = normalized.pop("expected_updated_at", None)
+    sync_source = str(normalized.pop("sync_source", "api") or "api")
+
+    if "labels" in normalized and "external_labels" not in normalized:
+        normalized["external_labels"] = normalized.pop("labels")
+    if "external_labels" in normalized and isinstance(normalized["external_labels"], list):
+        import json
+        normalized["external_labels"] = json.dumps(normalized["external_labels"])
+
     allowed = {
         "title", "description", "status", "priority", "due_date", "project_id",
         "story_points", "acceptance_criteria", "assignee", "ticket_type",
         "external_provider", "external_id", "external_url", "external_type",
-        "external_labels", "sync_status", "last_synced_at"
+        "external_labels", "sync_status", "last_synced_at",
+        "last_sync_error", "conflict_remote_json",
     }
-    updates = {k: v for k, v in fields.items() if k in allowed}
+    updates = {k: v for k, v in normalized.items() if k in allowed}
     if not updates:
         return None
 
-    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
-    values = list(updates.values())
-    values.append(task_id)
+    with CrossProcessLock("pmtool_db"):
+        with get_db() as con:
+            with con:
+                con.execute("BEGIN IMMEDIATE")
+                existing = con.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if not existing:
+                    return None
+                existing_dict = dict(existing)
 
-    with get_db() as con:
-        with con:
-            con.execute(f"UPDATE tasks SET {set_clause}, updated_at = CURRENT_TIMESTAMP WHERE id = ?", values)
-            cur = con.execute(
-                """SELECT t.*, p.name AS project_name, p.domain AS project_domain
-                   FROM tasks t
-                   LEFT JOIN projects p ON t.project_id = p.id
-                   WHERE t.id = ?""",
-                (task_id,),
-            )
-            row = cur.fetchone()
-            return dict(row) if row else None
+                if expected_version is not None:
+                    actual_ver = int(existing_dict.get("version") or 1)
+                    if int(expected_version) != actual_ver:
+                        raise ConflictError("task", task_id, int(expected_version), actual_ver, existing_dict)
+
+                if expected_updated_at is not None:
+                    actual_ts = str(existing_dict.get("updated_at") or "")
+                    if str(expected_updated_at) != actual_ts:
+                        raise ConflictError("task", task_id, expected_updated_at, actual_ts, existing_dict)
+
+                # If local/MCP modifies substantive fields on a linked task without explicitly overriding sync_status, mark pending_push
+                substantive = {"title", "description", "status", "priority", "external_labels", "story_points", "assignee", "ticket_type"}
+                if (
+                    "sync_status" not in updates
+                    and sync_source != "jira"
+                    and existing_dict.get("external_id")
+                    and (set(updates.keys()) & substantive)
+                    and existing_dict.get("sync_status") != "conflict"
+                ):
+                    updates["sync_status"] = "pending_push"
+
+                new_ts = utc_sql_timestamp(after=existing_dict.get("updated_at"))
+                if updates.get("sync_status") == "synced" and "last_synced_at" in updates:
+                    updates["last_synced_at"] = new_ts
+                set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+                values = list(updates.values())
+                values.extend([new_ts, task_id])
+
+                con.execute(
+                    f"UPDATE tasks SET {set_clause}, version = COALESCE(version, 1) + 1, updated_at = ? WHERE id = ?",
+                    values,
+                )
+                cur = con.execute(
+                    """SELECT t.*, p.name AS project_name, p.domain AS project_domain
+                       FROM tasks t
+                       LEFT JOIN projects p ON t.project_id = p.id
+                       WHERE t.id = ?""",
+                    (task_id,),
+                )
+                row = cur.fetchone()
+                updated_dict = dict(row) if row else None
+                if updated_dict:
+                    record_hub_event(
+                        source=sync_source,
+                        entity_type="task",
+                        entity_id=task_id,
+                        action="updated",
+                        project_id=updated_dict.get("project_id"),
+                        details={"fields": list(updates.keys()), "version": updated_dict.get("version")},
+                        conn=con,
+                    )
+                return updated_dict
 
 
 def delete_task(task_id: int) -> bool:
-    """Delete a task by ID."""
-    with get_db() as con:
-        with con:
-            cur = con.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-            return cur.rowcount > 0
+    """Delete a task by ID safely under cross-process lock."""
+    from sync_hub import CrossProcessLock, record_hub_event, utc_sql_timestamp
+    with CrossProcessLock("pmtool_db"):
+        with get_db() as con:
+            with con:
+                row = con.execute("SELECT project_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                cur = con.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+                if cur.rowcount > 0:
+                    record_hub_event(
+                        source="api",
+                        entity_type="task",
+                        entity_id=task_id,
+                        action="deleted",
+                        project_id=row["project_id"] if row else None,
+                        conn=con,
+                    )
+                return cur.rowcount > 0
 
 
 # ── Documents & Doc Folders CRUD ───────────────────────────────────────────────
@@ -883,11 +1015,13 @@ def create_data_source(
     project_id: int | None = None,
 ) -> dict:
     """Register a new structured data source."""
+    from sync_hub import utc_sql_timestamp
+    now_ts = utc_sql_timestamp()
     with get_db() as con:
         with con:
             cur = con.execute(
-                """INSERT INTO data_sources (name, source_type, file_path, table_name, file_size, row_count, column_count, schema_json, project_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO data_sources (name, source_type, file_path, table_name, file_size, row_count, column_count, schema_json, project_id, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    RETURNING *""",
                 (
                     name.strip(),
@@ -899,6 +1033,8 @@ def create_data_source(
                     column_count,
                     schema_json,
                     project_id,
+                    now_ts,
+                    now_ts,
                 ),
             )
             return dict(cur.fetchone())
@@ -930,6 +1066,38 @@ def delete_data_source(source_id: int) -> bool:
         with con:
             cur = con.execute("DELETE FROM data_sources WHERE id = ?", (source_id,))
             return cur.rowcount > 0
+
+
+def update_data_source_stats(
+    source_id: int,
+    row_count: int,
+    schema_json: str | None = None,
+    file_size: int | None = None,
+) -> dict | None:
+    """Update persisted row count, schema snapshot, and file size after dataset writes."""
+    from sync_hub import utc_sql_timestamp
+
+    with get_db() as con:
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            prev = con.execute("SELECT updated_at FROM data_sources WHERE id = ?", (source_id,)).fetchone()
+            if not prev:
+                return None
+            new_ts = utc_sql_timestamp(after=prev["updated_at"])
+            sets = ["row_count = ?", "updated_at = ?"]
+            vals: list = [int(row_count), new_ts]
+            if schema_json is not None:
+                sets.append("schema_json = ?")
+                vals.append(schema_json)
+            if file_size is not None:
+                sets.append("file_size = ?")
+                vals.append(int(file_size))
+            vals.append(source_id)
+
+            con.execute(f"UPDATE data_sources SET {', '.join(sets)} WHERE id = ?", vals)
+            cur = con.execute("SELECT * FROM data_sources WHERE id = ?", (source_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
 
 
 # ── Dashboards CRUD ────────────────────────────────────────────────────────────

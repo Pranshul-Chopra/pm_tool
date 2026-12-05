@@ -114,7 +114,10 @@ class BridgeService {
       });
       return res.task || res;
     },
-    updateTask: async (id: number, patch: Partial<Task>): Promise<Task> => {
+    updateTask: async (
+      id: number,
+      patch: Partial<Task> & { expected_version?: number; expected_updated_at?: string; auto_sync?: boolean; force?: boolean }
+    ): Promise<Task> => {
       const res = await this.request<any>(`/api/tasks/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(patch),
@@ -604,13 +607,36 @@ class BridgeService {
       this.request<{ snapshots: PreSyncSnapshot[] }>(`/api/projects/${projectId}/snapshots`),
     getBoardSchema: (projectId: number) =>
       this.request<DynamicBoardSchema>(`/api/projects/${projectId}/board-schema`),
-    pushTaskToJira: (taskId: number) =>
+    pushTaskToJira: (taskId: number, force = false) =>
       this.request<{ success: boolean; external_id?: string; external_url?: string }>(
         '/api/outposts/jira/push-task',
         {
           method: 'POST',
-          body: JSON.stringify({ task_id: taskId }),
+          body: JSON.stringify({ task_id: taskId, force }),
         }
+      ),
+    syncOutpost: (projectId: number, payload: { direction?: 'bidirectional' | 'push' | 'pull'; force_remote?: boolean } = {}) =>
+      this.request<{
+        success: boolean;
+        pushed_count: number;
+        pulled_count: number;
+        conflicts_count: number;
+        error?: string;
+      }>(`/api/projects/${projectId}/sync-outpost`, {
+        method: 'POST',
+        body: JSON.stringify({
+          direction: payload.direction || 'bidirectional',
+          force_remote: Boolean(payload.force_remote),
+        }),
+      }),
+    resolveTaskConflict: (taskId: number, resolution: 'keep_local' | 'keep_remote') =>
+      this.request<{ success: boolean; task?: Task; error?: string }>(`/api/tasks/${taskId}/resolve-conflict`, {
+        method: 'POST',
+        body: JSON.stringify({ resolution }),
+      }),
+    getSyncEvents: (sinceSeq = 0, limit = 50) =>
+      this.request<{ latest_seq: number; events: Array<any>; count: number }>(
+        `/api/sync/events?since=${sinceSeq}&limit=${limit}`
       ),
     pushArtifactToNotion: (artifactId: number) =>
       this.request<{ success: boolean; external_id?: string; external_url?: string }>(

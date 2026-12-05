@@ -36,17 +36,21 @@ def _get_analytics_db_path() -> Path:
 
 @contextmanager
 def get_analytics_db(read_only: bool = False):
-    """Context manager for analytics store SQLite connection."""
+    """Context manager for analytics store SQLite connection with WAL concurrency."""
     db_path = _get_analytics_db_path()
     if read_only:
         if not db_path.exists():
-            # Create if doesn't exist
-            conn = sqlite3.connect(str(db_path))
+            conn = sqlite3.connect(str(db_path), timeout=10.0)
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.close()
         uri = f"file:{db_path.as_posix()}?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=5.0)
+        con = sqlite3.connect(uri, uri=True, timeout=10.0)
+        con.execute("PRAGMA busy_timeout=10000")
     else:
         con = sqlite3.connect(str(db_path), timeout=10.0)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=10000")
+        con.execute("PRAGMA synchronous=NORMAL")
 
     con.row_factory = sqlite3.Row
     try:
@@ -759,3 +763,167 @@ def get_analytics_context_for_llm(project_id: Optional[int] = None) -> str:
 
     lines.append("=======================================================")
     return "\n".join(lines)
+
+
+def create_dataset_from_rows(
+    name: str,
+    rows: List[Dict[str, Any]],
+    project_id: Optional[int] = None,
+    sync_source: str = "api",
+) -> Dict[str, Any]:
+    """Create and materialize a new queryable dataset atomically from JSON record dicts."""
+    from sync_hub import CrossProcessLock, atomic_write_text, record_hub_event
+
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Dataset name is required.")
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+        raise ValueError("rows must be a non-empty list of JSON objects.")
+
+    with CrossProcessLock("analytics_datasets"):
+        upload_dir = _get_datasets_dir()
+        slug = _sanitize_ident(clean_name)
+        ts = int(time.time())
+        target_path = (upload_dir / f"agent_{ts}_{slug}.json").resolve()
+        counter = 1
+        while target_path.exists():
+            target_path = (upload_dir / f"agent_{ts}_{slug}_{counter}.json").resolve()
+            counter += 1
+
+        atomic_write_text(target_path, json.dumps(rows, ensure_ascii=False, indent=2))
+        try:
+            rec = ingest_data_source(file_path=str(target_path), name=clean_name, project_id=project_id)
+            record_hub_event(
+                source=sync_source,
+                entity_type="dataset",
+                entity_id=rec["id"],
+                action="created",
+                project_id=project_id,
+                details={"name": clean_name, "row_count": rec.get("row_count", len(rows))},
+            )
+            return rec
+        except Exception:
+            if target_path.exists():
+                try:
+                    target_path.unlink()
+                except Exception:
+                    pass
+            raise
+
+
+def write_dataset_rows(
+    source_id: int,
+    rows: List[Dict[str, Any]],
+    mode: str = "append",
+    expected_updated_at: Optional[str] = None,
+    sync_source: str = "api",
+) -> Dict[str, Any]:
+    """Append or replace structured rows safely under lock and optimistic version checks."""
+    from sync_hub import ConflictError, CrossProcessLock, atomic_write_text, record_hub_event
+
+    clean_mode = (mode or "append").strip().lower()
+    if clean_mode not in ("append", "replace"):
+        raise ValueError("mode must be 'append' or 'replace'.")
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+        raise ValueError("rows must be a non-empty list of JSON objects.")
+
+    with CrossProcessLock(f"dataset_{source_id}"):
+        source = db.get_data_source(source_id)
+        if not source:
+            raise ValueError(f"Data source {source_id} not found.")
+
+        if expected_updated_at is not None and str(expected_updated_at) != str(source.get("updated_at") or ""):
+            raise ConflictError("dataset", source_id, expected_updated_at, source.get("updated_at"), source)
+
+        table_name = source["table_name"]
+        with get_analytics_db() as con:
+            col_info = con.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+            table_cols = [r["name"] for r in col_info if r["name"] != "_row_id"]
+            if not table_cols:
+                raise ValueError(f"Table '{table_name}' has no writable columns.")
+
+            normalized_rows: List[List[str]] = []
+            matched_any_col = False
+            for item in rows:
+                sanitized_item = {_sanitize_ident(k): v for k, v in item.items()}
+                if any(col in sanitized_item for col in table_cols):
+                    matched_any_col = True
+                normalized_rows.append([
+                    str(sanitized_item[col]).strip() if sanitized_item.get(col) is not None else ""
+                    for col in table_cols
+                ])
+
+            if not matched_any_col:
+                raise ValueError(
+                    f"None of the supplied keys match dataset columns ({', '.join(table_cols)})."
+                )
+
+            con.execute("BEGIN IMMEDIATE")
+            if clean_mode == "replace":
+                con.execute(f'DELETE FROM "{table_name}"')
+
+            insert_cols = ", ".join(f'"{c}"' for c in table_cols)
+            placeholders = ", ".join("?" for _ in table_cols)
+            con.executemany(
+                f'INSERT INTO "{table_name}" ({insert_cols}) VALUES ({placeholders})',
+                normalized_rows,
+            )
+            total_rows = int(con.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0])
+
+            all_sample_rows = con.execute(
+                f'SELECT {insert_cols} FROM "{table_name}" LIMIT 150'
+            ).fetchall()
+            con.commit()
+
+        file_size = source.get("file_size") or 0
+        file_path = source.get("file_path") or ""
+        if source.get("source_type") == "json" and file_path:
+            try:
+                fp = Path(file_path)
+                existing_json: List[Dict[str, Any]] = []
+                if clean_mode == "append" and fp.exists():
+                    loaded = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, list):
+                        existing_json = loaded
+                new_json_rows = [
+                    {col: val for col, val in zip(table_cols, vals)}
+                    for vals in normalized_rows
+                ]
+                atomic_write_text(
+                    fp,
+                    json.dumps(existing_json + new_json_rows, ensure_ascii=False, indent=2),
+                )
+                file_size = fp.stat().st_size
+            except Exception:
+                pass
+
+        schema_list = []
+        for c in table_cols:
+            vals = [r[c] for r in all_sample_rows if r[c] not in (None, "")]
+            schema_list.append({
+                "name": c,
+                "type": _infer_type([str(v) for v in vals]),
+                "sample_values": list(dict.fromkeys([str(v) for v in vals]))[:5],
+            })
+
+        updated_source = db.update_data_source_stats(
+            source_id=source_id,
+            row_count=total_rows,
+            schema_json=json.dumps(schema_list),
+            file_size=file_size,
+        )
+        record_hub_event(
+            source=sync_source,
+            entity_type="dataset",
+            entity_id=source_id,
+            action=f"rows_{clean_mode}",
+            project_id=source.get("project_id"),
+            details={"inserted": len(normalized_rows), "total_rows": total_rows},
+        )
+        return {
+            "success": True,
+            "mode": clean_mode,
+            "inserted_count": len(normalized_rows),
+            "total_rows": total_rows,
+            "data_source": updated_source or source,
+        }

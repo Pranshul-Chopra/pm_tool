@@ -22,8 +22,8 @@ bp = Blueprint("main", __name__, template_folder=str(_get_base_dir() / "template
 
 @bp.before_request
 def _check_api_origin():
-    """Restricts API mutations to localhost/local-origin calls."""
-    if request.path.startswith("/api/") and request.method not in ("GET", "HEAD", "OPTIONS"):
+    """Restricts API and MCP mutations to localhost/local-origin calls."""
+    if (request.path.startswith("/api/") or request.path == "/mcp") and request.method not in ("GET", "HEAD", "OPTIONS"):
         origin = request.headers.get("Origin")
         sec_site = request.headers.get("Sec-Fetch-Site")
         if sec_site == "cross-site":
@@ -211,6 +211,42 @@ def project_detail(project_id: int):
         return jsonify({"status": "deleted", "id": project_id})
 
 
+def _create_task_from_payload(data: dict, project_id: int | None):
+    title = (data.get("title") or "").strip()
+    if not title:
+        raise ValueError("Task title is required")
+    ticket_type = str(data.get("ticket_type") or "task").strip().lower()
+    type_map = {"story": "Story", "bug": "Bug", "task": "Task", "epic": "Epic"}
+    labels = data.get("external_labels")
+    if labels is None:
+        labels = data.get("labels", [])
+    sync_source = str(data.get("sync_source") or request.headers.get("X-PM-Sync-Source") or "api")
+    task = db.create_task(
+        project_id=project_id,
+        title=title,
+        description=data.get("description", ""),
+        status=data.get("status", "todo"),
+        priority=data.get("priority", "medium"),
+        due_date=data.get("due_date", ""),
+        story_points=data.get("story_points", 0),
+        acceptance_criteria=data.get("acceptance_criteria", ""),
+        assignee=data.get("assignee", ""),
+        ticket_type=ticket_type,
+        external_type=data.get("external_type") or type_map.get(ticket_type, "Task"),
+        external_labels=labels,
+        sync_source=sync_source,
+    )
+    if data.get("auto_sync", True):
+        from sync_hub import sync_task_outbound
+        sync_res = sync_task_outbound(task["id"], source=sync_source)
+        fresh = db.get_task(task["id"]) or task
+        if not sync_res.get("skipped"):
+            fresh = dict(fresh)
+            fresh["outpost_sync"] = {k: v for k, v in sync_res.items() if k != "task"}
+        return fresh
+    return task
+
+
 @bp.route("/api/projects/<int:project_id>/tasks", methods=["GET", "POST"])
 def project_tasks(project_id: int):
     proj = db.get_project(project_id)
@@ -219,18 +255,10 @@ def project_tasks(project_id: int):
 
     if request.method == "POST":
         data = request.get_json(force=True) or {}
-        title = (data.get("title") or "").strip()
-        if not title:
-            return jsonify({"error": "Task title is required"}), 400
-
-        task = db.create_task(
-            project_id=project_id,
-            title=title,
-            description=data.get("description", ""),
-            status=data.get("status", "todo"),
-            priority=data.get("priority", "medium"),
-            due_date=data.get("due_date", ""),
-        )
+        try:
+            task = _create_task_from_payload(data, project_id)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
         return jsonify(task), 201
 
     tasks = db.get_project_tasks(project_id)
@@ -241,22 +269,10 @@ def project_tasks(project_id: int):
 def tasks():
     if request.method == "POST":
         data = request.get_json(force=True) or {}
-        title = (data.get("title") or "").strip()
-        project_id = data.get("project_id")
-        if not title:
-            return jsonify({"error": "Task title is required"}), 400
-
-        task = db.create_task(
-            project_id=project_id,
-            title=title,
-            description=data.get("description", ""),
-            status=data.get("status", "todo"),
-            priority=data.get("priority", "medium"),
-            due_date=data.get("due_date", ""),
-            story_points=data.get("story_points", 0),
-            acceptance_criteria=data.get("acceptance_criteria", ""),
-            assignee=data.get("assignee", ""),
-        )
+        try:
+            task = _create_task_from_payload(data, data.get("project_id"))
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
         return jsonify(task), 201
 
     project_id = request.args.get("project_id", type=int)
@@ -271,6 +287,29 @@ def tasks():
         search=search,
     )
     return jsonify({"tasks": task_list, "count": len(task_list)})
+
+
+@bp.route("/api/tasks/batch", methods=["POST"])
+def api_tasks_batch():
+    """Atomically create multiple stories/tasks under an optional project_id."""
+    data = request.get_json(force=True) or {}
+    project_id = data.get("project_id")
+    items = data.get("stories") if "stories" in data else data.get("tasks")
+    if not isinstance(items, list) or not items:
+        return jsonify({"error": "Non-empty 'stories' or 'tasks' array is required", "success": False}), 400
+
+    created = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_pid = item.get("project_id", project_id)
+        try:
+            created.append(_create_task_from_payload(item, item_pid))
+        except ValueError:
+            continue
+    if not created:
+        return jsonify({"error": "No valid story items with titles found", "success": False}), 400
+    return jsonify({"success": True, "count": len(created), "tasks": created}), 201
 
 
 @bp.route("/api/tasks/metrics", methods=["GET"])
@@ -447,10 +486,26 @@ def api_applied_actions():
 @bp.route("/api/tasks/<int:task_id>", methods=["PATCH", "DELETE"])
 def task_detail(task_id: int):
     if request.method == "PATCH":
+        from sync_hub import ConflictError, sync_task_outbound
         data = request.get_json(force=True) or {}
-        updated = db.update_task(task_id, **data)
+        patch_data = dict(data)
+        auto_sync = bool(patch_data.pop("auto_sync", True))
+        force = bool(patch_data.pop("force", False))
+        sync_source = str(patch_data.get("sync_source") or request.headers.get("X-PM-Sync-Source") or "api")
+        patch_data["sync_source"] = sync_source
+        try:
+            updated = db.update_task(task_id, **patch_data)
+        except ConflictError as ce:
+            return jsonify(ce.to_dict()), 409
         if not updated:
             return jsonify({"error": "Task not found"}), 404
+        if auto_sync:
+            changed = set(patch_data.keys()) - {"sync_source", "expected_version", "expected_updated_at"}
+            sync_res = sync_task_outbound(task_id, changed_fields=changed, force=force, source=sync_source)
+            fresh = dict(db.get_task(task_id) or updated)
+            if not sync_res.get("skipped"):
+                fresh["outpost_sync"] = {k: v for k, v in sync_res.items() if k != "task"}
+            return jsonify(fresh)
         return jsonify(updated)
 
     elif request.method == "DELETE":
@@ -1224,18 +1279,24 @@ def api_artifacts_update(artifact_id: int):
         except (ValueError, TypeError):
             project_id = None
 
-    updated = artifacts_db.update_artifact(
-        artifact_id=artifact_id,
-        title=data.get("title"),
-        content=data.get("content"),
-        doc_type=data.get("doc_type"),
-        project_id=project_id,
-        tags=data.get("tags"),
-        summary=data.get("summary"),
-        is_pinned=data.get("is_pinned"),
-        create_version=create_version,
-        version_summary=version_summary
-    )
+    from sync_hub import ConflictError
+    try:
+        updated = artifacts_db.update_artifact(
+            artifact_id=artifact_id,
+            title=data.get("title"),
+            content=data.get("content"),
+            doc_type=data.get("doc_type"),
+            project_id=project_id,
+            tags=data.get("tags"),
+            summary=data.get("summary"),
+            is_pinned=data.get("is_pinned"),
+            create_version=create_version,
+            version_summary=version_summary,
+            expected_updated_at=data.get("expected_updated_at"),
+            sync_source=str(data.get("sync_source") or request.headers.get("X-PM-Sync-Source") or "api"),
+        )
+    except ConflictError as ce:
+        return jsonify(ce.to_dict()), 409
     if not updated:
         return jsonify({"error": f"Artifact {artifact_id} not found"}), 404
     return jsonify({"artifact": updated, "success": True})
@@ -1476,6 +1537,45 @@ def api_data_sources_upload():
             except Exception:
                 pass
         return jsonify({"error": f"Ingestion failed: {str(e)}", "success": False}), 400
+
+
+@bp.route("/api/data/sources/json", methods=["POST"])
+def api_data_sources_create_json():
+    """Create and materialize a dataset directly from a JSON array of records."""
+    import data_engine
+    data = request.get_json(force=True) or {}
+    try:
+        rec = dict(data_engine.create_dataset_from_rows(
+            name=data.get("name", ""),
+            rows=data.get("rows") or [],
+            project_id=data.get("project_id"),
+        ))
+        rec["file_type"] = rec.get("source_type") or "json"
+        rec["columns_json"] = rec.get("schema_json") or "[]"
+        return jsonify({"success": True, "data_source": rec, **rec}), 201
+    except Exception as e:
+        return jsonify({"error": str(e), "success": False}), 400
+
+
+@bp.route("/api/data/sources/<int:source_id>/rows", methods=["POST"])
+def api_data_source_write_rows(source_id: int):
+    """Append or replace rows in an existing dataset."""
+    import data_engine
+    from sync_hub import ConflictError
+    data = request.get_json(force=True) or {}
+    try:
+        res = data_engine.write_dataset_rows(
+            source_id=source_id,
+            rows=data.get("rows") or [],
+            mode=data.get("mode", "append"),
+            expected_updated_at=data.get("expected_updated_at"),
+            sync_source=str(data.get("sync_source") or request.headers.get("X-PM-Sync-Source") or "api"),
+        )
+        return jsonify(res), 200
+    except ConflictError as ce:
+        return jsonify(ce.to_dict()), 409
+    except Exception as e:
+        return jsonify({"error": str(e), "success": False}), 400
 
 
 @bp.route("/api/data/sources/<int:source_id>", methods=["GET", "DELETE"])
@@ -2024,17 +2124,15 @@ def api_get_board_schema(project_id):
 
 @bp.route("/api/outposts/jira/push-task", methods=["POST"])
 def api_jira_push_task():
-    """Push an existing local task card to Jira."""
-    import db
-    from adapters.jira_ticket_adapter import JiraTicketAdapter
-    from ports.ticket_tracker import CreateTaskPayload
+    """Push a new or dirty local task card to Jira without creating duplicates."""
+    from sync_hub import sync_task_outbound
 
     data = request.get_json(force=True) or {}
     task_id = data.get("task_id")
     if not task_id:
         return jsonify({"error": "task_id is required", "success": False}), 400
 
-    task = db.get_task(task_id)
+    task = db.get_task(int(task_id))
     if not task:
         return jsonify({"error": "Task not found", "success": False}), 404
 
@@ -2042,44 +2140,60 @@ def api_jira_push_task():
     if not cfg or not cfg.get("base_url") or not cfg.get("auth_token"):
         return jsonify({"error": "Jira outpost is not configured.", "success": False}), 400
 
-    adapter = JiraTicketAdapter(
-        base_url=cfg["base_url"],
-        user_email=cfg.get("user_email", ""),
-        auth_token=cfg["auth_token"],
-        project_key=cfg.get("project_key", ""),
-        allow_localhost=True,
+    res = sync_task_outbound(
+        int(task_id),
+        changed_fields={"title", "description", "status", "external_labels"},
+        force=bool(data.get("force", False)),
+        source="api",
     )
+    if res.get("status") == "conflict":
+        return jsonify(res), 409
+    if not res.get("synced") and res.get("error"):
+        return jsonify({"error": res["error"], "success": False, **res}), 500
+    return jsonify({"success": True, **res}), 200
 
+
+@bp.route("/api/projects/<int:project_id>/sync-outpost", methods=["POST"])
+def api_sync_project_outpost(project_id: int):
+    """Non-destructive bidirectional Jira sync (pushes pending local stories first, then pulls & detects conflicts)."""
+    from sync_hub import sync_project_outpost
+    data = request.get_json(silent=True) or {}
     try:
-        ext_id = task.get("external_id")
-        if ext_id:
-            return jsonify({"success": True, "external_id": ext_id, "external_url": task.get("external_url")}), 200
-        else:
-            payload = CreateTaskPayload(
-                title=task["title"],
-                description=task.get("description", ""),
-                status=task.get("status", "todo"),
-                priority=task.get("priority", "medium"),
-                ticket_type=task.get("ticket_type", "task"),
-                story_points=task.get("story_points", 0),
-                assignee=task.get("assignee", ""),
-            )
-            entity = adapter.create_task(project_id=task["project_id"], payload=payload)
-            db.update_task(
-                task_id,
-                external_provider="jira",
-                external_id=entity.external_id,
-                external_url=entity.external_url,
-                external_type=entity.external_type,
-                sync_status="synced",
-            )
-            return jsonify({
-                "success": True,
-                "external_id": entity.external_id,
-                "external_url": entity.external_url,
-            }), 200
+        res = sync_project_outpost(
+            project_id=project_id,
+            direction=data.get("direction", "bidirectional"),
+            force_remote=bool(data.get("force_remote", False)),
+            source=str(data.get("sync_source") or request.headers.get("X-PM-Sync-Source") or "api"),
+        )
+        status_code = 200 if res.get("success") or res.get("conflicts_count", 0) > 0 else 400
+        return jsonify(res), status_code
+    except ValueError as e:
+        return jsonify({"error": str(e), "success": False}), 400
+
+
+@bp.route("/api/tasks/<int:task_id>/resolve-conflict", methods=["POST"])
+def api_resolve_task_conflict(task_id: int):
+    """Resolve a sync conflict on a task ('keep_local' or 'keep_remote')."""
+    from sync_hub import resolve_task_conflict
+    data = request.get_json(force=True) or {}
+    try:
+        res = resolve_task_conflict(
+            task_id=task_id,
+            resolution=data.get("resolution", "keep_local"),
+            source=str(data.get("sync_source") or request.headers.get("X-PM-Sync-Source") or "api"),
+        )
+        return jsonify(res), 200 if res.get("success") else 400
     except Exception as e:
-        return jsonify({"error": str(e), "success": False}), 500
+        return jsonify({"error": str(e), "success": False}), 400
+
+
+@bp.route("/api/sync/events", methods=["GET"])
+def api_sync_events():
+    """Return ordered hub change sequence for live UI refresh and multi-client sync."""
+    from sync_hub import get_sync_events
+    since = request.args.get("since", default=0, type=int)
+    limit = request.args.get("limit", default=100, type=int)
+    return jsonify(get_sync_events(since_seq=since, limit=limit)), 200
 
 
 @bp.route("/api/outposts/notion/push-artifact", methods=["POST"])
@@ -2135,6 +2249,23 @@ def api_gdocs_push_artifact():
         return jsonify(res), 200
     except Exception as e:
         return jsonify({"error": str(e), "success": False}), 500
+
+
+@bp.route("/mcp", methods=["POST"])
+def api_mcp_endpoint():
+    """Streamable HTTP JSON-RPC 2.0 MCP endpoint for Antigravity and agent clients."""
+    import mcp_server
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32700, "message": "Invalid JSON-RPC request object"},
+        }), 400
+    resp = mcp_server.handle_jsonrpc(payload, direct_only=True)
+    if resp is None:
+        return "", 204
+    return jsonify(resp), 200
 
 
 

@@ -76,6 +76,7 @@ export const BoardView: React.FC<BoardViewProps> = ({
   const [isLinkJiraOpen, setIsLinkJiraOpen] = useState(false);
   const [syncingJira, setSyncingJira] = useState(false);
   const [dynamicColumns, setDynamicColumns] = useState(COLUMNS);
+  const lastSyncSeqRef = useRef<number>(0);
 
   // DnD Sensors
   const sensors = useSensors(
@@ -160,6 +161,27 @@ export const BoardView: React.FC<BoardViewProps> = ({
   useEffect(() => {
     fetchTasks();
     fetchProjects();
+    AppBridge.api
+      .getSyncEvents(0, 1)
+      .then((res) => {
+        if (typeof res?.latest_seq === 'number') {
+          lastSyncSeqRef.current = res.latest_seq;
+        }
+      })
+      .catch(() => {});
+
+    const timer = setInterval(async () => {
+      try {
+        const res = await AppBridge.api.getSyncEvents(lastSyncSeqRef.current, 20);
+        if (typeof res?.latest_seq === 'number' && res.latest_seq > lastSyncSeqRef.current) {
+          lastSyncSeqRef.current = res.latest_seq;
+          await fetchTasks();
+          await fetchProjects();
+        }
+      } catch (_) {}
+    }, 4000);
+
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -175,14 +197,30 @@ export const BoardView: React.FC<BoardViewProps> = ({
   const handleSyncJira = async () => {
     if (!currentProjectId) return;
     setSyncingJira(true);
+    setError(null);
     try {
-      await AppBridge.api.linkProjectOutpost(currentProjectId, { provider: 'jira' });
+      const res = await AppBridge.api.syncOutpost(currentProjectId, { direction: 'bidirectional' });
       await fetchTasks();
       await fetchBoardSchema(currentProjectId);
+      if (res.conflicts_count > 0) {
+        setError(`Jira sync flagged ${res.conflicts_count} conflict(s) where local/MCP edits diverge from Jira.`);
+      } else if (!res.success && res.error) {
+        setError(`Jira sync warning: ${res.error}`);
+      }
     } catch (err: any) {
       setError(`Jira sync error: ${err.message}`);
     } finally {
       setSyncingJira(false);
+    }
+  };
+
+  const handleResolveConflict = async (taskId: number, resolution: 'keep_local' | 'keep_remote') => {
+    setError(null);
+    try {
+      await AppBridge.api.resolveTaskConflict(taskId, resolution);
+      await fetchTasks();
+    } catch (err: any) {
+      setError(`Conflict resolution failed: ${err.message}`);
     }
   };
 
@@ -307,15 +345,21 @@ export const BoardView: React.FC<BoardViewProps> = ({
     // Persist status change to Flask backend whenever targetStatus changed
     if (initialStatus && targetStatus !== initialStatus) {
       try {
-        await AppBridge.api.updateTask(activeTaskItem.id, {
+        const saved = await AppBridge.api.updateTask(activeTaskItem.id, {
           status: targetStatus,
+          expected_version: activeTaskItem.version,
         });
+        setTasks((prev) =>
+          prev.map((t) => (t.id.toString() === activeId ? { ...t, ...saved } : t))
+        );
       } catch (err: any) {
         console.error('Failed to sync card drop with core:', err);
-        // Rollback to initial status on network error
+        setError(err.message || 'Card changed externally; board refreshed.');
+        // Rollback and refetch fresh state on conflict or error
         setTasks((prev) =>
           prev.map((t) => (t.id.toString() === activeId ? { ...t, status: initialStatus } : t))
         );
+        fetchTasks();
       }
     }
   };
@@ -534,6 +578,41 @@ export const BoardView: React.FC<BoardViewProps> = ({
           <button onClick={() => setError(null)} className="text-xs hover:underline">
             Dismiss
           </button>
+        </div>
+      )}
+
+      {filteredTasks.some((t) => t.sync_status === 'conflict' || t.sync_status === 'sync_error') && (
+        <div className="mb-3 p-2.5 rounded-lg bg-[#e8a84c]/10 border border-[#e8a84c]/30 text-xs flex flex-col gap-1.5">
+          {filteredTasks
+            .filter((t) => t.sync_status === 'conflict' || t.sync_status === 'sync_error')
+            .slice(0, 3)
+            .map((t) => (
+              <div key={t.id} className="flex items-center justify-between gap-2 text-[#edeae4]">
+                <div className="truncate">
+                  <span className="font-mono uppercase text-[10px] px-1.5 py-0.5 rounded bg-[#e8a84c]/20 text-[#e8a84c] mr-2">
+                    {t.sync_status}
+                  </span>
+                  <span className="font-medium">{t.title}</span>
+                  {t.last_sync_error && <span className="text-[#9b9690] ml-2">({t.last_sync_error})</span>}
+                </div>
+                {t.sync_status === 'conflict' && (
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <button
+                      onClick={() => handleResolveConflict(t.id, 'keep_local')}
+                      className="px-2 py-1 rounded bg-[#e8a84c] text-black font-semibold text-[11px]"
+                    >
+                      Keep Local
+                    </button>
+                    <button
+                      onClick={() => handleResolveConflict(t.id, 'keep_remote')}
+                      className="px-2 py-1 rounded bg-[#222120] border border-[#2e2c2a] text-[#edeae4] text-[11px]"
+                    >
+                      Use Jira
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
         </div>
       )}
 

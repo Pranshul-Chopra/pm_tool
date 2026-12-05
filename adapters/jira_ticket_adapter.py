@@ -218,8 +218,8 @@ class JiraTicketAdapter(TicketTrackerPort):
             )
         return entities
 
-    def create_task(self, project_id: int, payload: CreateTaskPayload) -> TaskEntity:
-        """Creates an issue in Atlassian Jira and records a synced cached task locally."""
+    def _create_remote_issue(self, payload: CreateTaskPayload) -> tuple[str, str, str]:
+        """Push issue creation to Jira REST API v3 and return (issue_key, issue_url, jira_issue_type)."""
         jira_issue_type = payload.ticket_type.capitalize() if payload.ticket_type else "Task"
         if jira_issue_type not in ["Story", "Bug", "Task", "Epic"]:
             jira_issue_type = "Task"
@@ -248,12 +248,43 @@ class JiraTicketAdapter(TicketTrackerPort):
             }
         }
 
-        # Dispatch to Jira
         resp = self._http_request("/rest/api/3/issue", method="POST", data=jira_payload)
         issue_key = resp.get("key", f"{self.project_key}-1")
         issue_url = f"{self.base_url}/browse/{issue_key}"
+        return issue_key, issue_url, jira_issue_type
 
-        # Insert local replica in SQLite
+    def push_existing_task(self, task_id: int, payload: CreateTaskPayload) -> Dict[str, Any]:
+        """Push an already-created local/MCP task to Jira and stamp external metadata without duplicating."""
+        from sync_hub import utc_sql_timestamp
+
+        issue_key, issue_url, jira_issue_type = self._create_remote_issue(payload)
+        updated = db.update_task(
+            task_id,
+            external_provider="jira",
+            external_id=issue_key,
+            external_url=issue_url,
+            external_type=jira_issue_type,
+            sync_status="synced",
+            last_sync_error="",
+            conflict_remote_json="",
+            last_synced_at=utc_sql_timestamp(),
+            sync_source="jira",
+        )
+        return {
+            "success": True,
+            "external_id": issue_key,
+            "external_url": issue_url,
+            "external_type": jira_issue_type,
+            "task": updated,
+        }
+
+    def create_task(self, project_id: int, payload: CreateTaskPayload) -> TaskEntity:
+        """Creates an issue in Atlassian Jira and records a synced cached task locally."""
+        from sync_hub import utc_sql_timestamp
+
+        issue_key, issue_url, jira_issue_type = self._create_remote_issue(payload)
+        synced_at = utc_sql_timestamp()
+
         created = db.create_task(
             project_id=project_id,
             title=payload.title,
@@ -271,6 +302,8 @@ class JiraTicketAdapter(TicketTrackerPort):
             external_type=jira_issue_type,
             external_labels=payload.labels or [],
             sync_status="synced",
+            last_synced_at=synced_at,
+            sync_source="jira",
         )
 
         return TaskEntity(
@@ -296,26 +329,55 @@ class JiraTicketAdapter(TicketTrackerPort):
             updated_at=created.get("updated_at"),
         )
 
-    def update_task(self, task_id: int, patch: UpdateTaskPayload) -> TaskEntity:
-        """Updates task locally and syncs modifications to Jira."""
+    def update_task(self, task_id: int, patch: UpdateTaskPayload, force: bool = False) -> TaskEntity:
+        """Updates task locally and syncs modifications to Jira without swallowing remote errors."""
+        from sync_hub import ConflictError, utc_sql_timestamp
+
         existing = db.get_task(task_id)
         if not existing:
             raise ValueError(f"Task {task_id} not found.")
 
+        if existing.get("sync_status") == "conflict" and not force:
+            raise ConflictError("task", task_id, "resolved", "conflict", existing)
+
         ext_id = existing.get("external_id")
+        sync_stat = existing.get("sync_status") or "local"
+        sync_err = ""
+        synced_at = existing.get("last_synced_at")
+
         if ext_id:
             jira_update: Dict[str, Any] = {"fields": {}}
             if patch.title is not None:
                 jira_update["fields"]["summary"] = patch.title
+            if patch.description is not None:
+                jira_update["fields"]["description"] = {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{"type": "text", "text": patch.description or existing.get("title", "")}],
+                    }],
+                }
             if patch.labels is not None:
                 jira_update["fields"]["labels"] = patch.labels
-            try:
-                if jira_update["fields"]:
+            if jira_update["fields"]:
+                try:
                     self._http_request(f"/rest/api/3/issue/{ext_id}", method="PUT", data=jira_update)
-            except Exception:
-                pass
+                    sync_stat = "synced"
+                    synced_at = utc_sql_timestamp()
+                except Exception as exc:
+                    sync_stat = "sync_error"
+                    sync_err = str(exc)
+            else:
+                sync_stat = "synced" if sync_stat != "sync_error" else sync_stat
 
-        fields: Dict[str, Any] = {}
+        fields: Dict[str, Any] = {
+            "sync_status": sync_stat,
+            "last_sync_error": sync_err,
+            "sync_source": "jira" if sync_stat == "synced" else "api",
+        }
+        if synced_at is not None:
+            fields["last_synced_at"] = synced_at
         if patch.title is not None:
             fields["title"] = patch.title
         if patch.description is not None:
@@ -336,7 +398,7 @@ class JiraTicketAdapter(TicketTrackerPort):
 
         updated = db.update_task(task_id, **fields)
         labels = patch.labels if patch.labels is not None else []
-        return TaskEntity(
+        entity = TaskEntity(
             id=updated["id"],
             project_id=updated["project_id"],
             title=updated["title"],
@@ -353,13 +415,17 @@ class JiraTicketAdapter(TicketTrackerPort):
             external_id=updated.get("external_id"),
             external_url=updated.get("external_url"),
             external_type=updated.get("external_type", "Task"),
-            sync_status="synced",
+            sync_status=sync_stat,
             created_at=updated.get("created_at"),
             updated_at=updated.get("updated_at"),
         )
+        setattr(entity, "last_sync_error", sync_err)
+        return entity
 
     def transition_task(self, task_id: int, target_status: str) -> TaskTransitionResult:
-        """Executes workflow transition against Jira, committing changes to local replica."""
+        """Executes workflow transition against Jira, tracking remote failures cleanly."""
+        from sync_hub import utc_sql_timestamp
+
         existing = db.get_task(task_id)
         if not existing:
             return TaskTransitionResult(
@@ -375,26 +441,64 @@ class JiraTicketAdapter(TicketTrackerPort):
 
         if ext_id:
             try:
-                # Query available transitions for this issue
                 transitions_resp = self._http_request(f"/rest/api/3/issue/{ext_id}/transitions")
                 avail_transitions = transitions_resp.get("transitions", [])
                 match_id = None
                 for t in avail_transitions:
-                    if t.get("name", "").lower() == target_status.lower() or t.get("to", {}).get("name", "").lower() == target_status.lower():
+                    if (
+                        t.get("name", "").lower() == target_status.lower()
+                        or t.get("to", {}).get("name", "").lower() == target_status.lower()
+                    ):
                         match_id = t["id"]
                         break
 
-                if match_id:
-                    self._http_request(
-                        f"/rest/api/3/issue/{ext_id}/transitions",
-                        method="POST",
-                        data={"transition": {"id": match_id}},
+                if not match_id:
+                    err_msg = f"No Jira workflow transition matches status '{target_status}' for {ext_id}."
+                    db.update_task(
+                        task_id,
+                        sync_status="sync_error",
+                        last_sync_error=err_msg,
+                        sync_source="api",
                     )
-            except Exception as e:
-                # Record error or fallback
-                pass
+                    return TaskTransitionResult(
+                        task_id=task_id,
+                        old_status=old_status,
+                        new_status=target_status,
+                        success=False,
+                        sync_status="sync_error",
+                        error=err_msg,
+                    )
 
-        db.update_task(task_id, status=target_status, last_synced_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+                self._http_request(
+                    f"/rest/api/3/issue/{ext_id}/transitions",
+                    method="POST",
+                    data={"transition": {"id": match_id}},
+                )
+            except Exception as e:
+                err_msg = str(e)
+                db.update_task(
+                    task_id,
+                    sync_status="sync_error",
+                    last_sync_error=err_msg,
+                    sync_source="api",
+                )
+                return TaskTransitionResult(
+                    task_id=task_id,
+                    old_status=old_status,
+                    new_status=target_status,
+                    success=False,
+                    sync_status="sync_error",
+                    error=err_msg,
+                )
+
+        db.update_task(
+            task_id,
+            status=target_status,
+            sync_status="synced",
+            last_sync_error="",
+            last_synced_at=utc_sql_timestamp(),
+            sync_source="jira",
+        )
         return TaskTransitionResult(
             task_id=task_id,
             old_status=old_status,
@@ -407,10 +511,13 @@ class JiraTicketAdapter(TicketTrackerPort):
         """Deletes task locally."""
         return db.delete_task(task_id)
 
-    def sync_external(self, project_id: int) -> SyncResult:
+    def sync_external(self, project_id: int, force_remote: bool = False) -> SyncResult:
         """
-        Pulls active issues from Jira for project_key and hydrates the local SQLite cache.
+        Pulls active issues from Jira and updates local SQLite cache while flagging
+        dirty local/MCP edits as 'conflict' instead of blindly clobbering them.
         """
+        from sync_hub import utc_sql_timestamp
+
         if not self.project_key:
             return SyncResult(
                 provider="jira",
@@ -429,6 +536,8 @@ class JiraTicketAdapter(TicketTrackerPort):
             issues = resp.get("issues", [])
 
             pulled = 0
+            conflicts = 0
+            sync_ts = utc_sql_timestamp()
             for iss in issues:
                 key = iss.get("key")
                 fields = iss.get("fields", {})
@@ -439,15 +548,54 @@ class JiraTicketAdapter(TicketTrackerPort):
                 assignee = fields.get("assignee", {}).get("displayName", "") if fields.get("assignee") else ""
                 url = f"{self.base_url}/browse/{key}"
 
-                # Check if task already exists in local DB
                 with db.get_db() as conn:
                     cur = conn.execute(
-                        "SELECT id FROM tasks WHERE project_id = ? AND external_id = ?",
+                        "SELECT * FROM tasks WHERE project_id = ? AND external_id = ?",
                         (project_id, key),
                     )
-                    row = cur.fetchone()
+                    existing_row = cur.fetchone()
 
-                if row:
+                if existing_row:
+                    row = dict(existing_row)
+                    local_labels = []
+                    try:
+                        local_labels = json.loads(row.get("external_labels") or "[]")
+                    except Exception:
+                        local_labels = []
+
+                    is_dirty = row.get("sync_status") in ("pending_push", "sync_error", "conflict") or bool(
+                        row.get("last_synced_at")
+                        and row.get("updated_at")
+                        and str(row["updated_at"]) > str(row["last_synced_at"])
+                    )
+                    remote_differs = (
+                        row.get("title") != summary
+                        or str(row.get("status") or "").lower() != str(status_name or "").lower()
+                        or str(row.get("external_type") or "") != str(issue_type or "")
+                        or str(row.get("assignee") or "") != str(assignee or "")
+                        or sorted(str(x) for x in local_labels) != sorted(str(x) for x in labels)
+                    )
+
+                    if is_dirty and remote_differs and not force_remote:
+                        remote_snapshot = {
+                            "title": summary,
+                            "status": status_name,
+                            "external_type": issue_type,
+                            "labels": labels,
+                            "assignee": assignee,
+                            "external_url": url,
+                            "fetched_at": sync_ts,
+                        }
+                        db.update_task(
+                            row["id"],
+                            sync_status="conflict",
+                            conflict_remote_json=json.dumps(remote_snapshot),
+                            last_sync_error="Local/MCP edits conflict with upstream Jira changes.",
+                            sync_source="jira",
+                        )
+                        conflicts += 1
+                        continue
+
                     db.update_task(
                         row["id"],
                         title=summary,
@@ -456,7 +604,10 @@ class JiraTicketAdapter(TicketTrackerPort):
                         external_labels=json.dumps(labels),
                         assignee=assignee,
                         sync_status="synced",
-                        last_synced_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                        conflict_remote_json="",
+                        last_sync_error="",
+                        last_synced_at=sync_ts,
+                        sync_source="jira",
                     )
                 else:
                     db.create_task(
@@ -472,6 +623,8 @@ class JiraTicketAdapter(TicketTrackerPort):
                         external_type=issue_type,
                         external_labels=labels,
                         sync_status="synced",
+                        last_synced_at=sync_ts,
+                        sync_source="jira",
                     )
                 pulled += 1
 
@@ -480,7 +633,7 @@ class JiraTicketAdapter(TicketTrackerPort):
                 project_id=project_id,
                 pulled_count=pulled,
                 pushed_count=0,
-                conflicts_count=0,
+                conflicts_count=conflicts,
                 success=True,
             )
         except Exception as e:

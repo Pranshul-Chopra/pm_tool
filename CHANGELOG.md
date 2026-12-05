@@ -2,6 +2,32 @@
 
 All notable changes to **PM Tool** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [2.2.6] - 2026-12-05
+
+### 🤖 Antigravity MCP Hub & Direct Agent API
+- **Model Context Protocol Server (`mcp_server.py` & `POST /mcp`)**:
+  - Added both a Stdio MCP server (for Antigravity desktop tool calls) and HTTP Streamable JSON-RPC `/mcp` endpoint exposing `22` tools across projects, stories, artifacts, datasets, analytical dashboards, sync events, and Jira conflict resolution.
+  - Added PID-aware live server discovery via `runtime_port.json` (`_is_pid_running` + `/api/ping` verification) so external MCP clients forward writes through the running desktop hub when active, and fall back safely with shared locks when offline.
+- **Direct Agent REST Endpoints (`routes.py`, `data_engine.py`)**:
+  - `POST /api/tasks/batch-commit`: Atomic multi-story backlog creation from external agents.
+  - `POST /api/data/sources/json`, `POST /api/data/sources/<id>/rows`, `POST /api/data/sources/<id>/query`: JSON dataset creation, row append/replace, and safe SQL querying.
+
+### 🔐 Concurrency Control, WAL Hardening & Optimistic Versioning (`sync_hub.py`, Schema v9)
+- **Cross-Process Locking & Atomic Persistence (`sync_hub.py`)**:
+  - Added OS-level `CrossProcessLock` (`msvcrt.locking` / `fcntl.flock` + re-entrant `threading.RLock`) coordinating writes across desktop Flask workers and external MCP processes.
+  - Added `atomic_write_text` (`temp` -> `fsync` -> `os.replace`) for JSON datasets and `runtime_port.json`.
+  - Enabled SQLite `PRAGMA journal_mode=WAL` + `busy_timeout=10000` on `analytics_store.db` alongside `busy_timeout=10000` on `pmtool.db` and `artifacts.db`.
+- **Optimistic Concurrency & Conflict Rejection (`409 Conflict`)**:
+  - Schema v9 migration in `db.py` introduces `tasks.version`, `tasks.last_sync_error`, `tasks.conflict_remote_json`, and `sync_events`.
+  - Enforced `expected_version` / `expected_updated_at` checks returning structured HTTP `409` JSON on stale writes across tasks (`PATCH /api/tasks/<id>`), artifacts (`PUT /api/artifacts/<id>`), and datasets (`POST /api/data/sources/<id>/rows`).
+
+### 🔄 Non-Destructive Two-Way Jira Sync & Conflict Resolution (`adapters/jira_ticket_adapter.py`, `BoardView.tsx`)
+- **Non-Destructive Sync Engine**:
+  - Replaced destructive refresh behavior with `POST /api/projects/<id>/sync-outpost`: pushes pending local/MCP mutations first, pulls remote deltas, surfaces explicit `sync_error` states instead of swallowing errors, and flags divergent edits as `sync_status='conflict'` with a `conflict_remote_json` snapshot.
+  - Added `POST /api/tasks/<id>/resolve-conflict` (`keep_local` / `use_remote`) and `GET /api/sync/events` incremental change log.
+- **Live Board Refresh & Inline Conflict Banner (`electron/src/views/BoardView.tsx`)**:
+  - Added 4-second `getSyncEvents` polling, optimistic `expected_version` passing on Kanban card updates with `409` rollback/refetch, and inline `Keep Local` / `Use Jira` conflict actions.
+
 ## [2.2.5] - 2026-10-10
 
 ### 🌐 Hexagonal Architecture Nexus & 100% Local Parity

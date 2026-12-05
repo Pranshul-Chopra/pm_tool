@@ -7,7 +7,7 @@ import os
 import json
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from queue import Queue, Empty
 from pathlib import Path
 from typing import List, Dict, Optional, Any
@@ -42,6 +42,7 @@ class _ArtifactsPool:
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 10000")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
@@ -185,8 +186,18 @@ def _calculate_word_count(text: str) -> int:
     return len(text.split())
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _now_iso(after: Optional[str] = None) -> str:
+    now_dt = datetime.now(timezone.utc)
+    if after:
+        try:
+            prev_dt = datetime.fromisoformat(str(after).replace("Z", "+00:00"))
+            if prev_dt.tzinfo is None:
+                prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+            if now_dt <= prev_dt:
+                now_dt = prev_dt + timedelta(microseconds=1)
+        except ValueError:
+            pass
+    return now_dt.isoformat()
 
 
 # ── Core CRUD Methods ──────────────────────────────────────────────────────────
@@ -353,77 +364,95 @@ def update_artifact(
     is_pinned: Optional[int | bool] = None,
     create_version: bool = False,
     version_summary: str = "",
+    expected_updated_at: Optional[str] = None,
+    sync_source: str = "api",
     **kwargs,
 ) -> Optional[Dict[str, Any]]:
-    """Update fields of an artifact and optionally snapshot a new version."""
-    current = get_artifact(artifact_id)
-    if not current:
-        return None
+    """Update fields of an artifact with lock protection and optimistic timestamp check."""
+    from sync_hub import ConflictError, CrossProcessLock, record_hub_event
 
-    updates: Dict[str, Any] = {}
+    with CrossProcessLock("artifacts_db"):
+        current = get_artifact(artifact_id)
+        if not current:
+            return None
 
-    if title is not None:
-        updates["title"] = title.strip()
-    if content is not None:
-        updates["content"] = content
-        updates["word_count"] = _calculate_word_count(content)
-    if doc_type is not None:
-        updates["doc_type"] = doc_type.strip().lower()
-    if project_id is not None:
-        updates["project_id"] = project_id if project_id != 0 else None
-    if tags is not None:
-        updates["tags"] = json.dumps(tags) if isinstance(tags, list) else str(tags)
-    if summary is not None:
-        updates["summary"] = summary.strip()
-    if is_pinned is not None:
-        updates["is_pinned"] = 1 if is_pinned else 0
-    if "external_provider" in kwargs and kwargs["external_provider"] is not None:
-        updates["external_provider"] = kwargs["external_provider"]
-    if "external_id" in kwargs and kwargs["external_id"] is not None:
-        updates["external_id"] = kwargs["external_id"]
-    if "external_url" in kwargs and kwargs["external_url"] is not None:
-        updates["external_url"] = kwargs["external_url"]
-    if "external_properties" in kwargs and kwargs["external_properties"] is not None:
-        ep = kwargs["external_properties"]
-        updates["external_properties"] = json.dumps(ep) if isinstance(ep, dict) else str(ep)
-    if "sync_status" in kwargs and kwargs["sync_status"] is not None:
-        updates["sync_status"] = kwargs["sync_status"]
-    if "last_synced_at" in kwargs and kwargs["last_synced_at"] is not None:
-        updates["last_synced_at"] = kwargs["last_synced_at"]
+        if expected_updated_at is not None and str(expected_updated_at) != str(current.get("updated_at") or ""):
+            raise ConflictError("artifact", artifact_id, expected_updated_at, current.get("updated_at"), current)
 
-    if not updates and not create_version:
-        return current
+        updates: Dict[str, Any] = {}
 
-    updates["updated_at"] = _now_iso()
+        if title is not None:
+            updates["title"] = title.strip()
+        if content is not None:
+            updates["content"] = content
+            updates["word_count"] = _calculate_word_count(content)
+        if doc_type is not None:
+            updates["doc_type"] = doc_type.strip().lower()
+        if project_id is not None:
+            updates["project_id"] = project_id if project_id != 0 else None
+        if tags is not None:
+            updates["tags"] = json.dumps(tags) if isinstance(tags, list) else str(tags)
+        if summary is not None:
+            updates["summary"] = summary.strip()
+        if is_pinned is not None:
+            updates["is_pinned"] = 1 if is_pinned else 0
+        if "external_provider" in kwargs and kwargs["external_provider"] is not None:
+            updates["external_provider"] = kwargs["external_provider"]
+        if "external_id" in kwargs and kwargs["external_id"] is not None:
+            updates["external_id"] = kwargs["external_id"]
+        if "external_url" in kwargs and kwargs["external_url"] is not None:
+            updates["external_url"] = kwargs["external_url"]
+        if "external_properties" in kwargs and kwargs["external_properties"] is not None:
+            ep = kwargs["external_properties"]
+            updates["external_properties"] = json.dumps(ep) if isinstance(ep, dict) else str(ep)
+        if "sync_status" in kwargs and kwargs["sync_status"] is not None:
+            updates["sync_status"] = kwargs["sync_status"]
+        if "last_synced_at" in kwargs and kwargs["last_synced_at"] is not None:
+            updates["last_synced_at"] = kwargs["last_synced_at"]
 
-    set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
-    values = list(updates.values())
-    values.append(artifact_id)
+        if not updates and not create_version:
+            return current
 
-    with get_artifacts_db() as conn:
-        with conn:
-            conn.execute(f"UPDATE artifacts SET {set_clause} WHERE id = ?", tuple(values))
+        updates["updated_at"] = _now_iso(after=current.get("updated_at"))
 
-            # Handle version snapshot if explicitly requested or significant update
-            if create_version:
-                cur_v = conn.execute(
-                    "SELECT COALESCE(MAX(version_num), 0) + 1 AS next_v FROM artifact_versions WHERE artifact_id = ?",
-                    (artifact_id,),
-                )
-                next_v = cur_v.fetchone()["next_v"]
-                active_title = updates.get("title", current["title"])
-                active_content = updates.get("content", current["content"])
-                v_summary = version_summary.strip() or f"Revision {next_v}"
+        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+        values = list(updates.values())
+        values.append(artifact_id)
 
-                conn.execute(
-                    """
-                    INSERT INTO artifact_versions (artifact_id, version_num, title, content, summary, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (artifact_id, next_v, active_title, active_content, v_summary, updates["updated_at"]),
-                )
+        with get_artifacts_db() as conn:
+            with conn:
+                conn.execute(f"UPDATE artifacts SET {set_clause} WHERE id = ?", tuple(values))
 
-    return get_artifact(artifact_id)
+                # Handle version snapshot if explicitly requested or significant update
+                if create_version:
+                    cur_v = conn.execute(
+                        "SELECT COALESCE(MAX(version_num), 0) + 1 AS next_v FROM artifact_versions WHERE artifact_id = ?",
+                        (artifact_id,),
+                    )
+                    next_v = cur_v.fetchone()["next_v"]
+                    active_title = updates.get("title", current["title"])
+                    active_content = updates.get("content", current["content"])
+                    v_summary = version_summary.strip() or f"Revision {next_v}"
+
+                    conn.execute(
+                        """
+                        INSERT INTO artifact_versions (artifact_id, version_num, title, content, summary, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (artifact_id, next_v, active_title, active_content, v_summary, updates["updated_at"]),
+                    )
+
+        updated_art = get_artifact(artifact_id)
+        if updated_art:
+            record_hub_event(
+                source=sync_source,
+                entity_type="artifact",
+                entity_id=artifact_id,
+                action="updated",
+                project_id=updated_art.get("project_id"),
+                details={"title": updated_art.get("title"), "version_created": bool(create_version)},
+            )
+        return updated_art
 
 
 def delete_artifact(artifact_id: int) -> bool:
